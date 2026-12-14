@@ -4,75 +4,57 @@ ENV DEBIAN_FRONTEND=noninteractive
 ENV TERM=xterm
 
 RUN apt-get update && apt-get install -y \
-    openssh-server \
-    openssh-client \
     curl \
     ca-certificates \
     python3 \
     nano \
     git \
+    && curl -fsSL https://tailscale.com/install.sh | sh \
     && rm -rf /var/lib/apt/lists/*
 
-RUN mkdir -p /var/run/sshd /root/.ssh && \
-    echo 'root:123456' | chpasswd && \
-    sed -i 's/#PermitRootLogin prohibit-password/PermitRootLogin yes/' /etc/ssh/sshd_config
+RUN mkdir -p /var/lib/tailscale /var/run/tailscale
 
 RUN cat << 'EOF' > /start.sh
 #!/bin/bash
-export TERM=xterm
 
-echo ">>> [1] Server started at $(date)"
-service ssh start
+echo ">>> [1] Starting Tailscale (userspace mode)..."
+tailscaled --tun=userspace-networking --state=/var/lib/tailscale/tailscaled.state --socket=/var/run/tailscale/tailscaled.sock &
+sleep 3
 
-TUNNEL_PID=""
-SSH_CMD=""
+if [ -n "$TAILSCALE_AUTHKEY" ]; then
+    echo ">>> [2] Connecting to Tailscale SSH..."
+    tailscale --socket=/var/run/tailscale/tailscaled.sock up \
+        --authkey="${TAILSCALE_AUTHKEY}" \
+        --hostname="railway-vps" \
+        --ssh \
+        --accept-dns=false
 
-start_tunnel() {
-    rm -f /tmp/pinggy.log
-    ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -p 443 -R0:localhost:22 tcp@a.pinggy.io > /tmp/pinggy.log 2>&1 &
-    TUNNEL_PID=$!
-    sleep 5
+    sleep 3
+    TS_IP=$(tailscale --socket=/var/run/tailscale/tailscaled.sock ip -4 | head -n 1)
+    echo "=========================================="
+    echo "PERMANENT SSH IP:   ssh root@${TS_IP}"
+    echo "PERMANENT SSH HOST: ssh root@railway-vps"
+    echo "=========================================="
 
-    RAW_URL=$(grep -oE 'tcp://[^:]+:[0-9]+' /tmp/pinggy.log | head -n 1)
-    if [ -n "$RAW_URL" ]; then
-        HOST=$(echo "$RAW_URL" | sed -E 's|tcp://([^:]+):([0-9]+)|\1|')
-        PORT=$(echo "$RAW_URL" | sed -E 's|tcp://([^:]+):([0-9]+)|\2|')
-        SSH_CMD="ssh -p ${PORT} root@${HOST}"
-        echo "=========================================="
-        echo "SSH COMMAND: $SSH_CMD"
-        echo "PASSWORD:    123456"
-        echo "=========================================="
-
-        if [ -n "$BOT_TOKEN" ] && [ -n "$CHAT_ID" ]; then
-            curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
-                -d chat_id="${CHAT_ID}" \
-                -d text="رابط الـ SSH الجديد: ${SSH_CMD} | الباسورد: 123456" > /dev/null
-        fi
-    else
-        echo ">>> Waiting for Pinggy tunnel URL..."
-        cat /tmp/pinggy.log
+    if [ -n "$BOT_TOKEN" ] && [ -n "$CHAT_ID" ]; then
+        curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
+            -d chat_id="${CHAT_ID}" \
+            -d text="السيرفر اشتغل! عنوان SSH الدائمي: ssh root@${TS_IP} أو ssh root@railway-vps" > /dev/null
     fi
-}
-
-echo ">>> [2] Starting Pinggy TCP SSH Tunnel..."
-start_tunnel
+else
+    echo ">>> ERROR: TAILSCALE_AUTHKEY is missing in Railway Variables!"
+fi
 
 COUNT=0
 while true; do
-    # إذا انتهت مهلة الـ 60 دقيقة الخاصة بـ Pinggy، يعيد فتح النفق تلقائياً
-    if [ -z "$TUNNEL_PID" ] || ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
-        echo ">>> Tunnel expired or disconnected, reconnecting..."
-        start_tunnel
-    fi
-
     curl -s https://httpbin.org/get > /dev/null
     COUNT=$((COUNT + 1))
-    echo "[$(date)] Keep-Alive #$COUNT | $SSH_CMD"
+    echo "[$(date)] Keep-Alive #$COUNT | IP: ${TS_IP:-pending}"
 
     if [ -n "$BOT_TOKEN" ] && [ -n "$CHAT_ID" ] && [ $((COUNT % 15)) -eq 1 ]; then
         curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
             -d chat_id="${CHAT_ID}" \
-            -d text="السيرفر بعده شغال (#${COUNT}) - ${SSH_CMD}" > /dev/null
+            -d text="السيرفر بعده شغال (#${COUNT}) - IP: ${TS_IP}" > /dev/null
     fi
 
     sleep 120
