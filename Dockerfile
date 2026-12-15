@@ -1,8 +1,9 @@
 FROM ubuntu:22.04
 
 ENV DEBIAN_FRONTEND=noninteractive
+ENV PYTHONUNBUFFERED=1
 
-# 1. تثبيت SSH وشهادات HTTPS (ضرورية جداً لعمل Tailscale عند حظر UDP)
+# 1. تثبيت SSH وشهادات HTTPS والأساسيات
 RUN apt-get update && apt-get install -y --no-install-recommends \
     openssh-server ca-certificates curl wget nano git python3 tmux htop \
     && update-ca-certificates \
@@ -20,18 +21,45 @@ RUN mkdir -p /run/sshd \
     && ssh-keygen -A \
     && printf "Port 2222\nPermitRootLogin yes\nPasswordAuthentication yes\nKbdInteractiveAuthentication no\nUsePAM no\nSubsystem sftp internal-sftp\n" > /etc/ssh/sshd_config
 
-# 4. إنشاء سكربت التشغيل مع Keep-Alive و Tailscale (وضع HTTPS/DERP)
+# 4. إنشاء سيرفر Keep-Alive مستقل يدعم الطلبات المتزامنة (ThreadingHTTPServer)
+RUN cat << 'EOF' > /keepalive.py
+import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+port = int(os.environ.get("PORT", 8080))
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.end_headers()
+
+    def log_message(self, format, *args):
+        pass
+
+print(f">>> Keep-Alive server listening on port {port}", flush=True)
+ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
+EOF
+
+# 5. إنشاء سكربت التشغيل الرئيسي
 RUN cat << 'EOF' > /start.sh
 #!/bin/bash
+
+echo ">>> Starting Blitz VPS..."
 
 # تعيين كلمة مرور root
 echo "root:${SSH_PASSWORD:-123456}" | chpasswd
 
 # تشغيل SSH و SFTP
 mkdir -p /run/sshd
-/usr/sbin/sshd
+/usr/sbin/sshd && echo ">>> SSH + SFTP started on port 2222"
 
-# تشغيل Tailscale بوضع userspace (يعمل تلقائياً عبر HTTPS عند حظر UDP)
+# تشغيل Tailscale بالخلفية (وضع HTTPS/DERP)
 mkdir -p /tmp/tailscale
 (
   while true; do
@@ -46,6 +74,8 @@ mkdir -p /tmp/tailscale
         --authkey="$TAILSCALE_AUTHKEY" \
         --hostname="blitz-vps" \
         --accept-dns=false || true
+      TS_IP=$(tailscale --socket=/tmp/tailscale/tailscaled.sock ip -4 2>/dev/null)
+      echo ">>> Tailscale IP: ${TS_IP:-pending}"
     else
       echo ">>> ERROR: TAILSCALE_AUTHKEY is missing!"
     fi
@@ -54,7 +84,7 @@ mkdir -p /tmp/tailscale
   done
 ) &
 
-# حلقة Keep-Alive داخلية (إذا أضفت رابط تطبيقك في متغير APP_URL)
+# حلقة Keep-Alive داخلية (تشتغل تلقائياً إذا ضفت متغير APP_URL)
 if [ -n "$APP_URL" ]; then
   (
     while true; do
@@ -62,30 +92,11 @@ if [ -n "$APP_URL" ]; then
       curl -fsS "$APP_URL" > /dev/null 2>&1 || true
     done
   ) &
+  echo ">>> Internal Keep-Alive active for $APP_URL"
 fi
 
-# سيرفر ويب يقرأ بورت المنصة تلقائياً للرد على Blitz Cloud و UptimeRobot
-exec python3 -c '
-import os
-from http.server import BaseHTTPRequestHandler, HTTPServer
-
-port = int(os.environ.get("PORT", 8080))
-
-class H(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain")
-        self.end_headers()
-        self.wfile.write(b"OK")
-    def do_HEAD(self):
-        self.send_response(200)
-        self.end_headers()
-    def log_message(self, *args):
-        pass
-
-print(f">>> Keep-Alive server listening on port {port}", flush=True)
-HTTPServer(("0.0.0.0", port), H).serve_forever()
-'
+# تشغيل سيرفر الويب بالواجهة الأمامية (يقرأ PORT تلقائياً)
+exec python3 -u /keepalive.py
 EOF
 
 RUN chmod +x /start.sh
