@@ -1,27 +1,30 @@
-FROM ubuntu:22.04
+FROM python:3.11-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV PYTHONUNBUFFERED=1
 
-# 1. تثبيت SSH وشهادات HTTPS والأساسيات
+# 1. تثبيت Dropbear (SSH) مع دعم SFTP والأدوات الأساسية
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    openssh-server ca-certificates curl wget nano git python3 tmux htop \
+    dropbear-bin openssh-sftp-server ca-certificates curl wget nano git tmux htop procps \
     && update-ca-certificates \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
-# 2. تثبيت Tailscale
+# 2. تثبيت مكتبات البوت بشكل دائم (بايثون 3.11 و pip مدمجان مسبقاً)
+RUN pip install --no-cache-dir telethon requests
+
+# 3. تثبيت Tailscale
 RUN curl -fsSL https://pkgs.tailscale.com/stable/tailscale_latest_amd64.tgz -o /tmp/ts.tgz \
     && tar -xzf /tmp/ts.tgz -C /tmp \
     && cp /tmp/tailscale_*_amd64/tailscale /usr/local/bin/ \
     && cp /tmp/tailscale_*_amd64/tailscaled /usr/local/bin/ \
     && rm -rf /tmp/ts.tgz /tmp/tailscale_*
 
-# 3. إعداد SSH و SFTP على بورت 2222
-RUN mkdir -p /run/sshd \
-    && ssh-keygen -A \
-    && printf "Port 2222\nPermitRootLogin yes\nPasswordAuthentication yes\nKbdInteractiveAuthentication no\nUsePAM no\nSubsystem sftp internal-sftp\n" > /etc/ssh/sshd_config
+# 4. توليد مفاتيح التشفير لخادم Dropbear مسبقاً
+RUN mkdir -p /etc/dropbear \
+    && dropbearkey -t ed25519 -f /etc/dropbear/dropbear_ed25519_host_key \
+    && dropbearkey -t rsa -f /etc/dropbear/dropbear_rsa_host_key
 
-# 4. إنشاء سيرفر Keep-Alive مستقل يدعم الطلبات المتزامنة (ThreadingHTTPServer)
+# 5. إنشاء سيرفر Keep-Alive مستقل يدعم الطلبات المتزامنة
 RUN cat << 'EOF' > /keepalive.py
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -46,18 +49,20 @@ print(f">>> Keep-Alive server listening on port {port}", flush=True)
 ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
 EOF
 
-# 5. إنشاء سكربت التشغيل الرئيسي
+# 6. إنشاء سكربت التشغيل الرئيسي
 RUN cat << 'EOF' > /start.sh
 #!/bin/bash
 
-echo ">>> Starting Blitz VPS..."
+echo ">>> Starting Dock VPS..."
 
 # تعيين كلمة مرور root
 echo "root:${SSH_PASSWORD:-123456}" | chpasswd
 
-# تشغيل SSH و SFTP
-mkdir -p /run/sshd
-/usr/sbin/sshd && echo ">>> SSH + SFTP started on port 2222"
+# تشغيل Dropbear (SSH + SFTP على بورت 2222) مع طباعة السجلات للـ Logs
+dropbear -F -E -p 2222 \
+  -r /etc/dropbear/dropbear_ed25519_host_key \
+  -r /etc/dropbear/dropbear_rsa_host_key &
+echo ">>> Dropbear SSH + SFTP started on port 2222"
 
 # تشغيل Tailscale بالخلفية (وضع HTTPS/DERP)
 mkdir -p /tmp/tailscale
@@ -72,7 +77,7 @@ mkdir -p /tmp/tailscale
     if [ -n "$TAILSCALE_AUTHKEY" ]; then
       tailscale --socket=/tmp/tailscale/tailscaled.sock up \
         --authkey="$TAILSCALE_AUTHKEY" \
-        --hostname="blitz-vps" \
+        --hostname="${TS_HOSTNAME:-dock-vps}" \
         --accept-dns=false || true
       TS_IP=$(tailscale --socket=/tmp/tailscale/tailscaled.sock ip -4 2>/dev/null)
       echo ">>> Tailscale IP: ${TS_IP:-pending}"
@@ -95,7 +100,7 @@ if [ -n "$APP_URL" ]; then
   echo ">>> Internal Keep-Alive active for $APP_URL"
 fi
 
-# تشغيل سيرفر الويب بالواجهة الأمامية (يقرأ PORT تلقائياً)
+# تشغيل سيرفر الويب بالواجهة الأمامية
 exec python3 -u /keepalive.py
 EOF
 
