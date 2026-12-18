@@ -1,16 +1,26 @@
-FROM python:3.11-slim
+FROM ubuntu:22.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV PYTHONUNBUFFERED=1
+ENV LANG=C.UTF-8
+ENV LC_ALL=C.UTF-8
 
-# 1. تثبيت Dropbear (SSH) مع دعم SFTP والأدوات الأساسية
+# 1. تثبيت Dropbear (SSH) مع دعم SFTP والأدوات الأساسية + متطلبات إضافة مستودع Python 3.11
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    dropbear-bin openssh-sftp-server ca-certificates curl wget nano git tmux htop procps \
+    dropbear-bin openssh-sftp-server ca-certificates curl wget gnupg \
+    software-properties-common nano git tmux screen htop procps tzdata \
     && update-ca-certificates \
+    && ([ -e /usr/lib/sftp-server ] || ln -s /usr/lib/openssh/sftp-server /usr/lib/sftp-server) \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
-# 2. تثبيت مكتبات البوت بشكل دائم (بايثون 3.11 و pip مدمجان مسبقاً)
-RUN pip install --no-cache-dir telethon requests
+# 2. تثبيت Python 3.11 + pip (بدون المساس بـ python3 الافتراضي 3.10 الخاص بأوبنتو)
+RUN add-apt-repository -y ppa:deadsnakes/ppa \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+      python3.11 python3.11-venv python3.11-dev \
+    && curl -fsSL https://bootstrap.pypa.io/get-pip.py | python3.11 \
+    && python3.11 -m pip install --no-cache-dir telethon requests \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # 3. تثبيت Tailscale
 RUN curl -fsSL https://pkgs.tailscale.com/stable/tailscale_latest_amd64.tgz -o /tmp/ts.tgz \
@@ -53,7 +63,7 @@ EOF
 RUN cat << 'EOF' > /start.sh
 #!/bin/bash
 
-echo ">>> Starting Dock VPS..."
+echo ">>> Starting Dock VPS (Ubuntu 22.04)..."
 
 # تعيين كلمة مرور root
 echo "root:${SSH_PASSWORD:-123456}" | chpasswd
@@ -101,7 +111,7 @@ if [ -n "$APP_URL" ]; then
 fi
 
 # تشغيل سيرفر الويب بالواجهة الأمامية
-exec python3 -u /keepalive.py
+exec python3.11 -u /keepalive.py
 EOF
 
 RUN chmod +x /start.sh
